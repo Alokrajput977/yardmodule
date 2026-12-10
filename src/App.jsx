@@ -3160,6 +3160,136 @@ const WagonRake3D = ({
   );
 };
 
+// ============================================================================
+// CONTAINER PLACEMENT
+// Yard file mein har path/bay = ek 20 ft cell (~6.1 m). Isliye:
+//   20 ft -> 1 bay
+//   40 ft -> 2 bay: hamesha (odd, even) jodi: 001+002, 003+004, ... 015+016
+//            API 015 bheje ya 016, dono ka matlab wahi ek jodi hai.
+// ============================================================================
+const LEN_40FT = 12.2;
+const TIER_HEIGHT = 2.6;
+const MAX_TIER = 6;
+const END_GAP = 0.1; // do containers ke beech chhota gap (m)
+
+// "022/015" -> "022/016", "022/016" -> "022/015"
+function getPartnerBayId(id) {
+  const m = String(id).match(/^(.*\D)(\d+)$/);
+  if (!m) return null;
+  const bay = parseInt(m[2], 10);
+  const partner = bay % 2 === 1 ? bay + 1 : bay - 1;
+  if (partner < 1) return null;
+  return m[1] + String(partner).padStart(m[2].length, "0");
+}
+
+// Kya do cells ek hi line mein, sire se sira mila kar lage hain?
+function areEndToEnd(a, b) {
+  const dx = b.cx - a.cx, dz = b.cz - a.cz;
+  const dist = Math.hypot(dx, dz);
+  const sideways = Math.abs(-dx * Math.sin(a.angle) + dz * Math.cos(a.angle));
+  return dist > 4.5 && dist < 8 && sideways < 1;
+}
+
+function placeContainers(slots, containers, center) {
+  const lngScale = Math.cos((center.lat * Math.PI) / 180);
+  const cellsById = new Map();
+  const allCells = [];
+
+  slots.forEach((slot) => {
+    const id = formatSlotId(slot.id);
+    const points = slot.polygon.map(([lat, lng]) => ({
+      x: (lng - center.lng) * LAT_TO_METERS * lngScale,
+      z: -(lat - center.lat) * LAT_TO_METERS,
+    }));
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    points.forEach((p) => {
+      minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+      minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+    });
+    let len = 0, angle = 0;
+    for (let i = 0; i < points.length - 1; i++) {
+      const dx = points[i + 1].x - points[i].x, dz = points[i + 1].z - points[i].z;
+      const d = Math.hypot(dx, dz);
+      if (d > len) { len = d; angle = Math.atan2(dz, dx); }
+    }
+    const cell = { cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2, angle, len, levels: new Set() };
+    if (!cellsById.has(id)) cellsById.set(id, []);
+    const list = cellsById.get(id);
+    // Same jagah dobara likha hua slot ignore karo
+    if (list.some((c) => Math.hypot(c.cx - cell.cx, c.cz - cell.cz) < 1)) return;
+    list.push(cell);
+    allCells.push(cell);
+  });
+
+  const result = [];
+  const problems = [];
+
+  containers.forEach((container) => {
+    const tier = parseInt(container.stack || "1", 10);
+    if (!(tier >= 1 && tier <= MAX_TIER)) return;
+    const own = cellsById.get(container.loc);
+    if (!own) return;
+
+    const is40 = parseInt(container.size, 10) >= 40;
+    const y = (tier - 1) * TIER_HEIGHT + TIER_HEIGHT / 2 + 0.1;
+    const home = own[0];
+    let used, x, z, angle = home.angle, lenScale = 1;
+
+    if (is40) {
+      const partnerId = getPartnerBayId(container.loc);
+      const candidates = [...own.slice(1), ...((partnerId && cellsById.get(partnerId)) || [])];
+      const partner = candidates.find((c) => areEndToEnd(home, c));
+      if (partner) {
+        // Normal case: dono bays ke theek beech mein
+        used = [home, partner];
+        x = (home.cx + partner.cx) / 2;
+        z = (home.cz + partner.cz) / 2;
+        const span = Math.hypot(partner.cx - home.cx, partner.cz - home.cz) + (home.len + partner.len) / 2;
+        lenScale = Math.min(1, (span - END_GAP) / LEN_40FT);
+      } else {
+        // Jodi nahi mili: agar paas mein doosra cell hai to apne cell se bahar mat niklo
+        used = [home];
+        x = home.cx; z = home.cz;
+        const crowded = allCells.some((c) => c !== home && areEndToEnd(home, c));
+        if (crowded) {
+          lenScale = Math.min(1, (home.len - END_GAP) / LEN_40FT);
+          problems.push(`${container.id} (${container._rawKey}): 40ft ki jodi wali bay file mein nahi mili`);
+        }
+      }
+    } else {
+      const free = own.find((c) => (c === home || areEndToEnd(home, c)) && !c.levels.has(tier)) || home;
+      used = [free];
+      x = free.cx; z = free.cz; angle = free.angle;
+    }
+
+    // Ek jagah + ek tier par do container physically possible nahi: yeh data ki galti hai
+    if (used.some((c) => c.levels.has(tier))) {
+      problems.push(`${container.id} (${container._rawKey}): is jagah par pehle se container hai`);
+      return;
+    }
+    used.forEach((c) => c.levels.add(tier));
+    result.push({ ...container, x, y, z, angle, is40, lenScale });
+  });
+
+  if (problems.length) console.warn(`[Yard] ${problems.length} location problem:`, problems);
+
+  // Khali level ka gray filler: har 20ft cell ka apna, isliye kisi se takrata nahi
+  const fillers = [];
+  allCells.forEach((c) => {
+    const top = Math.max(0, ...c.levels);
+    for (let lvl = 1; lvl < top; lvl++) {
+      if (c.levels.has(lvl)) continue;
+      fillers.push({
+        id: `EMPTY-${c.cx.toFixed(1)}-${c.cz.toFixed(1)}-${lvl}`,
+        isEmpty: true, x: c.cx, y: (lvl - 1) * TIER_HEIGHT + TIER_HEIGHT / 2 + 0.1, z: c.cz,
+        angle: c.angle, is40: false, lenScale: 1, stack: lvl,
+      });
+    }
+  });
+
+  return [...result, ...fillers];
+}
+
 function App() {
   const [slots, setSlots] = useState([]);
   const [containers, setContainers] = useState([]);
@@ -3257,112 +3387,10 @@ function App() {
     return () => clearInterval(intervalId);
   }, [fetchEquipment]);
 
-  const placedContainers = useMemo(() => {
-    const slotGroups = {};
-    const lngScale = Math.cos((center.lat * Math.PI) / 180);
-
-    slots.forEach((slot) => {
-      const formattedId = formatSlotId(slot.id);
-      if (!slotGroups[formattedId]) slotGroups[formattedId] = { polygons: [] };
-      const points = slot.polygon.map((coord) => ({ x: (coord[1] - center.lng) * LAT_TO_METERS * lngScale, z: -(coord[0] - center.lat) * LAT_TO_METERS }));
-      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      points.forEach((p) => { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z); });
-      const cx = (minX + maxX) / 2; const cz = (minZ + maxZ) / 2;
-      let maxDist = 0, angle = 0;
-      for (let i = 0; i < points.length - 1; i++) {
-        const dx = points[i + 1].x - points[i].x; const dz = points[i + 1].z - points[i].z;
-        const dist = Math.hypot(dx, dz);
-        if (dist > maxDist) { maxDist = dist; angle = Math.atan2(dz, dx); }
-      }
-      // `len` = the real footprint length of this slot cell — used later to size 40ft
-      // containers to the actual gap between their two sub-slots instead of a fixed length.
-      slotGroups[formattedId].polygons.push({ cx, cz, angle, len: maxDist });
-    });
-
-    const result = [];
-    containers.forEach((container) => {
-      const stackLvl = parseInt(container.stack || "1", 10);
-      if (stackLvl < 1 || stackLvl > 6) return;
-      const group = slotGroups[container.loc];
-      if (!group) return;
-
-      const is40 = container.size === "40";
-      const height = 2.6;
-      const y = (stackLvl - 1) * height + height / 2 + 0.1;
-
-      let x = 0, z = 0, angle = 0, lenScale = 1;
-      if (is40) {
-        const polys = group.polygons;
-        if (polys.length >= 2) {
-          // Sirf woh do slot-cells lo jo sabse zyada door hain — yehi asli 2 sub-slot
-          // hain jo milke 40ft bay banate hain. Sirf inhi ka use karne se container
-          // exactly unke beech center hoga aur uski length real gap ke hisaab se set
-          // hogi — ab woh apni jagah se bahar overflow nahi karega.
-          let bestA = 0, bestB = 1, bestDist = -1;
-          for (let a = 0; a < polys.length; a++) {
-            for (let b = a + 1; b < polys.length; b++) {
-              const dx = polys[b].cx - polys[a].cx, dz = polys[b].cz - polys[a].cz;
-              const dist = Math.hypot(dx, dz);
-              if (dist > bestDist) { bestDist = dist; bestA = a; bestB = b; }
-            }
-          }
-          const pA = polys[bestA], pB = polys[bestB];
-          x = (pA.cx + pB.cx) / 2;
-          z = (pA.cz + pB.cz) / 2;
-          angle = pA.angle;
-          const span = bestDist + (pA.len + pB.len) / 2;
-          lenScale = span > 0.5 ? Math.min(1.15, Math.max(0.75, span / 12.2)) : 1;
-        } else {
-          const p = polys[0];
-          x = p.cx; z = p.cz; angle = p.angle;
-        }
-      } else {
-        const stackKey = `stack_${stackLvl}`;
-        if (group[stackKey] === undefined) group[stackKey] = 0;
-        const polyIndex = group[stackKey] % group.polygons.length;
-        const targetPoly = group.polygons[polyIndex];
-        x = targetPoly.cx; z = targetPoly.cz; angle = targetPoly.angle;
-        group[stackKey]++;
-      }
-      result.push({ ...container, x, y, z, angle, is40, lenScale });
-    });
-
-    // === EMPTY-SLOT GRAY FILL ===
-    // Har physical column (ek fixed x,z jagah jahan containers stack hote hain) ke liye check karo:
-    // agar us column mein koi upar wala stack level occupied hai lekin uske neeche ke levels khali
-    // hain, to unn khali levels par ek gray "empty" placeholder container daal do.
-    const columnMap = new Map();
-    const HEIGHT = 2.6;
-    result.forEach((c) => {
-      const key = `${c.x.toFixed(2)}_${c.z.toFixed(2)}`;
-      if (!columnMap.has(key)) columnMap.set(key, { stacks: new Map(), is40: c.is40, angle: c.angle, x: c.x, z: c.z, lenScale: c.lenScale });
-      columnMap.get(key).stacks.set(c.stack, true);
-    });
-
-    const placeholders = [];
-    columnMap.forEach((col) => {
-      const levels = Array.from(col.stacks.keys());
-      const maxStack = Math.max(...levels);
-      for (let lvl = 1; lvl < maxStack; lvl++) {
-        if (!col.stacks.has(lvl)) {
-          const y = (lvl - 1) * HEIGHT + HEIGHT / 2 + 0.1;
-          placeholders.push({
-            id: `EMPTY-${col.x.toFixed(1)}-${col.z.toFixed(1)}-${lvl}`,
-            isEmpty: true,
-            x: col.x,
-            y,
-            z: col.z,
-            angle: col.angle,
-            is40: col.is40,
-            lenScale: col.lenScale,
-            stack: lvl,
-          });
-        }
-      }
-    });
-
-    return [...result, ...placeholders];
-  }, [slots, containers, center]);
+  const placedContainers = useMemo(
+    () => placeContainers(slots, containers, center),
+    [slots, containers, center]
+  );
 
   if (loading) {
     return <div className={`screen-message ${isDark ? "dark" : "light"}`}>Loading Live 3D Engine…</div>;
